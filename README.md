@@ -7,6 +7,7 @@ Hono service behind the canonical `api.namche.net` endpoint.
 - receive external webhooks
 - validate app-specific incoming auth
 - forward to OpenClaw agents over Tailscale HTTPS
+- accept lead forms from public Namche sites and mail them to the team
 
 ## Current Endpoints
 
@@ -15,6 +16,7 @@ Hono service behind the canonical `api.namche.net` endpoint.
 - `POST /v1/webhooks/agents/:agentId/webform/:formId`
 - `POST /v1/webhooks/agents/:agentId/gmail/:subscription` (optional, Gmail Pub/Sub push)
 - `POST /v1/webhooks/agents/:agentId/todoist/:accountId` (optional, Todoist app webhooks)
+- `POST /v1/lead` (optional, shared lead intake for public sites)
 
 ## Configuration
 
@@ -34,6 +36,10 @@ Current config shape:
   - each agent defines:
     - `url`
     - `openclawHooksToken`
+- `leads` (optional; omit or set `enabled: false` to leave `/v1/lead` unregistered):
+  - `smtp.host`, `smtp.port` (default `587`, STARTTLS required; `465` uses implicit TLS), `smtp.user`, `smtp.password`, `smtp.from`
+  - `rateLimit.perHour` (per client IP and per e-mail address, default `5`), `rateLimit.globalPerHour` (default `100`)
+  - `sites.<siteId>.label` (shown in the subject), `sites.<siteId>.origins` (browser origins allowed for this site), `sites.<siteId>.to` (recipients)
 - `apps`:
   - currently `krisp`, optional `github`, optional `gmail`, optional `todoist`
   - defines:
@@ -148,6 +154,51 @@ Forwarded payload:
   "deliver": false
 }
 ```
+
+## Lead Intake
+
+Optional route — active when `leads` is configured and `leads.enabled` is not `false`.
+
+Incoming endpoint:
+
+- `POST /v1/lead`, `Content-Type: application/json`, at most 16 KB, no cookies (`credentials: "omit"`)
+- CORS: only the origins listed under `leads.sites.*.origins`; methods `POST`, `OPTIONS`; header `Content-Type`
+- the request `Origin` must belong to the site named in the body, otherwise `403`
+
+Body:
+
+```json
+{
+  "site": "belegbar",
+  "kind": "pilot",
+  "email": "name@kanzlei.at",
+  "name": "Erika Muster",
+  "organization": "Kanzlei Muster",
+  "phone": "+43 ...",
+  "message": "free text",
+  "page": "/preise",
+  "fields": { "mandanten": "12" },
+  "website": ""
+}
+```
+
+- `site` (required): a key of `leads.sites`
+- `email` (required): the address replies go to
+- `kind` (optional, default `lead`): lowercase slug such as `pilot`, `contact`, `demo`
+- `name`, `organization`, `phone`, `page` (single line) and `message` (multi-line): optional strings with length limits
+- `fields`: optional flat object (at most 20 keys) for site-specific extras
+- `website`: honeypot; a non-empty value is answered with `202` and dropped
+
+Responses:
+
+- `202 {"ok": true}`: mailed, or silently dropped (honeypot, rate limit)
+- `400 {"ok": false, "error": "..."}`: invalid JSON, unknown site, missing or invalid e-mail, field too long
+- `403`: origin not allowed for this site; `413`: body too large
+- `502 {"ok": false, "error": "delivery_failed"}`: the SMTP relay did not accept the mail; the page should ask to try again
+
+Delivery: one plain-text mail per lead from `leads.smtp.from` to the site's recipients, `Reply-To` set to the
+sender. Nothing is stored on the host, and logs carry only site, kind and outcome, never the person's data.
+Rate-limit counters live in memory and reset on restart.
 
 ## Gmail Pub/Sub Forwarding
 

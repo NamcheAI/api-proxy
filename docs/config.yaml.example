@@ -12,6 +12,34 @@ WEBFORM_ALLOWED_ORIGINS:
   - https://tashi.namche.ai
   # add any other origins that host webforms
 
+# leads is optional — omit to disable POST /v1/lead
+leads:
+  enabled: true
+  smtp:
+    host: smtp.khumbu.namche.net
+    port: 587
+    user: api-proxy
+    password: <SMTP_RELAY_PASSWORD_API_PROXY>
+    from: "Namche <leads@namche.net>"
+  rateLimit:
+    perHour: 5        # per client IP and per e-mail address
+    globalPerHour: 100
+  sites:
+    belegbar:
+      label: belegbar.ai
+      origins:
+        - https://belegbar.ai
+        - https://www.belegbar.ai
+      to:
+        - office@namche.ai
+    aletora:
+      label: aletora.eu
+      origins:
+        - https://aletora.eu
+        - https://www.aletora.eu
+      to:
+        - office@namche.ai
+
 agents:
   tashi:
     url: https://tashi.silverside-mermaid.ts.net
