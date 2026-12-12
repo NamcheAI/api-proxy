@@ -6,6 +6,7 @@ import { createRemoteJWKSet, jwtVerify } from 'jose';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import yaml from 'js-yaml';
+import nodemailer from 'nodemailer';
 
 const app = new Hono();
 
@@ -35,6 +36,21 @@ const APP_DEFINITIONS = {
 
 // webform route — generic, formId from URL path
 const WEBFORM_PATH = '/v1/webhooks/agents/:agentId/webform/:formId';
+
+// Shared lead route for public Namche sites (pilot, contact, demo requests).
+const LEAD_PATH = '/v1/lead';
+const LEAD_MAX_BODY_BYTES = 16 * 1024;
+const LEAD_FIELD_LIMITS = {
+  name: 200,
+  organization: 200,
+  phone: 60,
+  page: 300,
+  message: 5000,
+};
+const LEAD_EXTRA_MAX_KEYS = 20;
+const LEAD_EXTRA_MAX_CHARS = 1000;
+const LEAD_RATE_WINDOW_MS = 60 * 60 * 1000;
+const LEAD_SMTP_TIMEOUT_MS = 15000;
 
 const rawConfig = loadConfig(configPath);
 const config = normalizeConfig(rawConfig);
@@ -113,6 +129,15 @@ app.use('/v1/webhooks/agents/*', cors({
   maxAge: 86400,
 }));
 
+if (config.leads.enabled) {
+  app.use(LEAD_PATH, cors({
+    origin: (origin) => (config.leads.allowedOrigins.includes(origin) ? origin : null),
+    allowMethods: ['POST', 'OPTIONS'],
+    allowHeaders: ['Content-Type'],
+    maxAge: 86400,
+  }));
+}
+
 app.get('/healthz', (c) => {
   const routes = [];
   if (isAppRouteEnabled('krisp')) routes.push(APP_DEFINITIONS.krisp.path);
@@ -120,6 +145,7 @@ app.get('/healthz', (c) => {
   if (config.webform.enabled) routes.push(WEBFORM_PATH);
   if (isAppRouteEnabled('gmail')) routes.push(APP_DEFINITIONS.gmail.path);
   if (isAppRouteEnabled('todoist')) routes.push(APP_DEFINITIONS.todoist.path);
+  if (config.leads.enabled) routes.push(LEAD_PATH);
 
   return c.json({
     ok: true,
@@ -133,7 +159,9 @@ app.get('/healthz', (c) => {
       webform: config.webform.enabled,
       gmail: isAppRouteEnabled('gmail'),
       todoist: isAppRouteEnabled('todoist'),
+      leads: config.leads.enabled,
     },
+    leadSites: Object.keys(config.leads.sites),
     agents: Object.keys(config.agents),
     webformAllowedOrigins: config.webformAllowedOrigins,
     routes,
@@ -145,6 +173,7 @@ if (isAppRouteEnabled('github')) app.post(APP_DEFINITIONS.github.path, handleGit
 if (config.webform.enabled) app.post(WEBFORM_PATH, handleWebformWebhook);
 if (isAppRouteEnabled('gmail')) app.post(APP_DEFINITIONS.gmail.path, handleGmailWebhook);
 if (isAppRouteEnabled('todoist')) app.post(APP_DEFINITIONS.todoist.path, handleTodoistWebhook);
+if (config.leads.enabled) app.post(LEAD_PATH, handleLead);
 
 app.post('/v1/webhooks/apps/*', (c) => {
   log('warn', `[api-proxy] invalid_path family=apps path=${new URL(c.req.url).pathname}`);
@@ -520,6 +549,95 @@ function normalizeConfig(raw) {
     webformAllowedOrigins: normalizedWebformAllowedOrigins,
     agents: normalizedAgents,
     apps: normalizedApps,
+    leads: normalizeLeadsConfig(raw.leads),
+  };
+}
+
+function normalizeLeadsConfig(leads) {
+  if (leads === undefined || leads === null) {
+    return { enabled: false, sites: {}, allowedOrigins: [] };
+  }
+  if (typeof leads !== 'object' || Array.isArray(leads)) {
+    throw new Error('[api-proxy] leads must be an object');
+  }
+
+  const enabled = leads.enabled ?? true;
+  if (typeof enabled !== 'boolean') {
+    throw new Error('[api-proxy] leads.enabled must be a boolean');
+  }
+  if (!enabled) {
+    return { enabled: false, sites: {}, allowedOrigins: [] };
+  }
+
+  const smtp = leads.smtp ?? {};
+  if (!smtp || typeof smtp !== 'object' || Array.isArray(smtp)) {
+    throw new Error('[api-proxy] leads.smtp must be an object');
+  }
+  const normalizedSmtp = {
+    host: String(smtp.host ?? '').trim(),
+    port: Number(smtp.port ?? 587),
+    user: String(smtp.user ?? '').trim(),
+    password: String(smtp.password ?? ''),
+    from: String(smtp.from ?? '').trim(),
+  };
+  for (const key of ['host', 'from']) {
+    if (!normalizedSmtp[key]) throw new Error(`[api-proxy] leads.smtp.${key} is required`);
+  }
+  if (!Number.isInteger(normalizedSmtp.port) || normalizedSmtp.port <= 0) {
+    throw new Error('[api-proxy] leads.smtp.port must be a positive integer');
+  }
+
+  const rateLimit = leads.rateLimit ?? {};
+  const perHour = Number(rateLimit.perHour ?? 5);
+  const globalPerHour = Number(rateLimit.globalPerHour ?? 100);
+  if (!Number.isInteger(perHour) || perHour <= 0 || !Number.isInteger(globalPerHour) || globalPerHour <= 0) {
+    throw new Error('[api-proxy] leads.rateLimit values must be positive integers');
+  }
+
+  const sites = leads.sites ?? {};
+  if (!sites || typeof sites !== 'object' || Array.isArray(sites) || Object.keys(sites).length === 0) {
+    throw new Error('[api-proxy] leads.sites must define at least one site');
+  }
+
+  const normalizedSites = {};
+  const allowedOrigins = new Set();
+  for (const [siteId, site] of Object.entries(sites)) {
+    if (!/^[a-z0-9][a-z0-9.-]{0,62}$/.test(siteId)) {
+      throw new Error(`[api-proxy] Invalid lead site id '${siteId}'`);
+    }
+    if (!site || typeof site !== 'object' || Array.isArray(site)) {
+      throw new Error(`[api-proxy] Invalid lead site config for '${siteId}'`);
+    }
+    const origins = (Array.isArray(site.origins) ? site.origins : [])
+      .map((origin) => String(origin ?? '').trim())
+      .filter(Boolean);
+    const to = (Array.isArray(site.to) ? site.to : [])
+      .map((address) => String(address ?? '').trim())
+      .filter(Boolean);
+    if (origins.length === 0) throw new Error(`[api-proxy] Lead site '${siteId}' needs origins`);
+    if (to.length === 0) throw new Error(`[api-proxy] Lead site '${siteId}' needs to`);
+    for (const origin of origins) {
+      if (!/^https?:\/\/[^/\s]+$/.test(origin)) {
+        throw new Error(`[api-proxy] Lead site '${siteId}' origin '${origin}' must be scheme://host`);
+      }
+      allowedOrigins.add(origin);
+    }
+    for (const address of to) {
+      if (!isValidEmail(address)) throw new Error(`[api-proxy] Lead site '${siteId}' has invalid recipient`);
+    }
+    normalizedSites[siteId] = {
+      label: String(site.label ?? siteId).trim() || siteId,
+      origins,
+      to,
+    };
+  }
+
+  return {
+    enabled: true,
+    smtp: normalizedSmtp,
+    rateLimit: { perHour, globalPerHour },
+    sites: normalizedSites,
+    allowedOrigins: [...allowedOrigins],
   };
 }
 
@@ -1064,3 +1182,210 @@ async function forwardToAgent(agentConfig, payload, signal) {
 
   return new Response(responseBody, { status: upstream.status, headers: responseHeaders });
 }
+
+// ---------------------------------------------------------------------------
+// Leads: POST /v1/lead
+//
+// Public sites send pilot, contact and demo requests here. Nothing is stored on
+// this host: every accepted lead becomes one plain-text mail to the site's
+// recipients (Reply-To is the person who sent it). Logs carry site, kind and
+// outcome only, never the person's data.
+
+function isValidEmail(value) {
+  const text = String(value ?? '');
+  return text.length <= 254 && /^[^\s@<>()",;:\\]+@[^\s@<>()",;:\\]+\.[^\s@<>()",;:\\]+$/.test(text);
+}
+
+function singleLine(value) {
+  return String(value ?? '').replace(/[\r\n\t\u2028\u2029]+/g, ' ').trim();
+}
+
+const leadRateBuckets = new Map();
+
+function leadRateAllowed(key, limit, now) {
+  const since = now - LEAD_RATE_WINDOW_MS;
+  const stamps = (leadRateBuckets.get(key) ?? []).filter((stamp) => stamp > since);
+  if (stamps.length >= limit) {
+    leadRateBuckets.set(key, stamps);
+    return false;
+  }
+  stamps.push(now);
+  leadRateBuckets.set(key, stamps);
+  return true;
+}
+
+function pruneLeadRateBuckets(now) {
+  const since = now - LEAD_RATE_WINDOW_MS;
+  for (const [key, stamps] of leadRateBuckets) {
+    if (!stamps.some((stamp) => stamp > since)) leadRateBuckets.delete(key);
+  }
+}
+
+export function resetLeadRateLimits() {
+  leadRateBuckets.clear();
+}
+
+let leadTransport = null;
+
+function getLeadTransport() {
+  if (!leadTransport) {
+    const { host, port, user, password } = config.leads.smtp;
+    leadTransport = nodemailer.createTransport({
+      host,
+      port,
+      secure: port === 465,
+      requireTLS: port !== 465,
+      auth: user ? { user, pass: password } : undefined,
+      connectionTimeout: LEAD_SMTP_TIMEOUT_MS,
+      greetingTimeout: LEAD_SMTP_TIMEOUT_MS,
+      socketTimeout: LEAD_SMTP_TIMEOUT_MS,
+    });
+  }
+  return leadTransport;
+}
+
+// Tests replace the SMTP transport with an in-memory one.
+export function setLeadTransport(transport) {
+  leadTransport = transport;
+}
+
+// Returns { lead } or { error }. Unknown keys are ignored; site-specific
+// extras go into `fields`.
+export function parseLead(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return { error: 'invalid_body' };
+
+  const site = String(body.site ?? '').trim();
+  if (!site) return { error: 'missing_site' };
+
+  const email = String(body.email ?? '').trim();
+  if (!isValidEmail(email)) return { error: 'invalid_email' };
+
+  const kind = String(body.kind ?? 'lead').trim() || 'lead';
+  if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(kind)) return { error: 'invalid_kind' };
+
+  const lead = { site, kind, email, honeypot: false };
+  for (const [key, max] of Object.entries(LEAD_FIELD_LIMITS)) {
+    const value = body[key];
+    if (value === undefined || value === null) continue;
+    if (typeof value !== 'string') return { error: `invalid_${key}` };
+    const text = key === 'message' ? value.replace(/\r\n?/g, '\n').trim() : singleLine(value);
+    if (text.length > max) return { error: `invalid_${key}` };
+    if (text) lead[key] = text;
+  }
+
+  const fields = body.fields ?? {};
+  if (!fields || typeof fields !== 'object' || Array.isArray(fields)) return { error: 'invalid_fields' };
+  const entries = Object.entries(fields);
+  if (entries.length > LEAD_EXTRA_MAX_KEYS) return { error: 'invalid_fields' };
+  lead.fields = {};
+  for (const [key, value] of entries) {
+    if (!/^[A-Za-z0-9_-]{1,40}$/.test(key)) return { error: 'invalid_fields' };
+    if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') {
+      return { error: 'invalid_fields' };
+    }
+    const text = singleLine(value);
+    if (text.length > LEAD_EXTRA_MAX_CHARS) return { error: 'invalid_fields' };
+    if (text) lead.fields[key] = text;
+  }
+
+  // Honeypot: a hidden input named `website` that people leave empty.
+  if (typeof body.website === 'string' ? body.website.trim() !== '' : body.website !== undefined && body.website !== null) {
+    lead.honeypot = true;
+  }
+
+  return { lead };
+}
+
+export function buildLeadMail(lead, siteConfig, origin, receivedAt) {
+  const who = lead.organization || lead.name || lead.email;
+  const subject = singleLine(`[${siteConfig.label}] ${lead.kind}: ${who}`).slice(0, 200);
+  const row = (label, value) => `${`${label}:`.padEnd(14)}${value}`;
+  const lines = [`Neue Anfrage über ${siteConfig.label} (${lead.kind})`, '', row('E-Mail', lead.email)];
+  if (lead.name) lines.push(row('Name', lead.name));
+  if (lead.organization) lines.push(row('Organisation', lead.organization));
+  if (lead.phone) lines.push(row('Telefon', lead.phone));
+  for (const [key, value] of Object.entries(lead.fields)) lines.push(row(key, value));
+  if (lead.message) lines.push('', 'Nachricht:', lead.message);
+  lines.push(
+    '',
+    '--',
+    row('Seite', lead.page || '-'),
+    row('Origin', origin),
+    row('Eingang', receivedAt.toISOString()),
+    row('Website', lead.site),
+    '',
+    'Antworten geht direkt an die anfragende Person (Reply-To).',
+  );
+
+  return {
+    from: config.leads.smtp.from,
+    to: siteConfig.to,
+    replyTo: lead.name ? { name: lead.name, address: lead.email } : lead.email,
+    subject,
+    text: `${lines.join('\n')}\n`,
+    headers: { 'X-Namche-Lead-Site': lead.site, 'X-Namche-Lead-Kind': lead.kind },
+  };
+}
+
+async function handleLead(c) {
+  const accepted = () => c.json({ ok: true }, 202);
+  const origin = c.req.header('origin') ?? '';
+
+  const declaredLength = Number(c.req.header('content-length') ?? 0);
+  if (declaredLength > LEAD_MAX_BODY_BYTES) return c.json({ ok: false, error: 'too_large' }, 413);
+  const raw = await c.req.arrayBuffer();
+  if (raw.byteLength > LEAD_MAX_BODY_BYTES) return c.json({ ok: false, error: 'too_large' }, 413);
+
+  let body;
+  try {
+    body = JSON.parse(toUtf8(raw));
+  } catch {
+    return c.json({ ok: false, error: 'invalid_json' }, 400);
+  }
+
+  const { lead, error } = parseLead(body);
+  if (error) {
+    log('warn', `[api-proxy] app=lead outcome=rejected error=${error}`);
+    return c.json({ ok: false, error }, 400);
+  }
+
+  const siteConfig = config.leads.sites[lead.site];
+  if (!siteConfig) {
+    log('warn', `[api-proxy] app=lead outcome=rejected error=unknown_site`);
+    return c.json({ ok: false, error: 'unknown_site' }, 400);
+  }
+  if (!siteConfig.origins.includes(origin)) {
+    log('warn', `[api-proxy] app=lead site=${lead.site} outcome=rejected error=origin_not_allowed`);
+    return c.json({ ok: false, error: 'origin_not_allowed' }, 403);
+  }
+
+  if (lead.honeypot) {
+    log('info', `[api-proxy] app=lead site=${lead.site} kind=${lead.kind} outcome=dropped reason=honeypot`);
+    return accepted();
+  }
+
+  const now = Date.now();
+  pruneLeadRateBuckets(now);
+  const ip = singleLine(c.req.header('x-real-ip') ?? '') || 'unknown';
+  const { perHour, globalPerHour } = config.leads.rateLimit;
+  const withinLimits = leadRateAllowed(`ip:${ip}`, perHour, now)
+    && leadRateAllowed(`email:${lead.email.toLowerCase()}`, perHour, now)
+    && leadRateAllowed('global', globalPerHour, now);
+  if (!withinLimits) {
+    log('warn', `[api-proxy] app=lead site=${lead.site} kind=${lead.kind} outcome=dropped reason=rate_limit`);
+    return accepted();
+  }
+
+  try {
+    await getLeadTransport().sendMail(buildLeadMail(lead, siteConfig, origin, new Date(now)));
+  } catch (sendError) {
+    const reason = singleLine(sendError?.code ?? 'send_failed');
+    log('error', `[api-proxy] app=lead site=${lead.site} kind=${lead.kind} outcome=failed error=${reason}`);
+    return c.json({ ok: false, error: 'delivery_failed' }, 502);
+  }
+
+  log('info', `[api-proxy] app=lead site=${lead.site} kind=${lead.kind} outcome=sent`);
+  return accepted();
+}
+
+export { app };

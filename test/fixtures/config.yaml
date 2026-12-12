@@ -25,3 +25,28 @@ apps:
         accounts:
           jodok:
             clientSecret: test-todoist-client-secret
+
+leads:
+  enabled: true
+  smtp:
+    host: smtp.example.test
+    port: 587
+    user: api-proxy
+    password: test-password
+    from: "Namche Leads <leads@example.test>"
+  rateLimit:
+    perHour: 2
+    globalPerHour: 50
+  sites:
+    belegbar:
+      label: belegbar.ai
+      origins:
+        - https://belegbar.example
+        - https://www.belegbar.example
+      to:
+        - office@example.test
+    aletora:
+      origins:
+        - https://aletora.example
+      to:
+        - hello@example.test
